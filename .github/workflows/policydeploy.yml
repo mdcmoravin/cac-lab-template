@@ -1,0 +1,130 @@
+# Controls as code: deploys every controls/*/policy.json to Azure Policy at subscription scope.
+#   Pull request -> validate only (no Azure access)
+#   Merge to main -> validate, wait for approval in the "policy-admin" environment, then deploy
+# The file in Git is sent to Azure as-is, plus provenance (commit, run, file hash) in metadata.
+name: policy-deploy
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['controls/**']
+  push:
+    branches: [main]
+    paths: ['controls/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate control files
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(controls/*/policy.json)
+          [ ${#files[@]} -gt 0 ] || { echo "::error::No controls/*/policy.json found"; exit 1; }
+          rc=0
+          for f in "${files[@]}"; do
+            if ! jq empty "$f" 2>/dev/null; then
+              echo "::error file=$f::Not valid JSON"; rc=1; continue
+            fi
+            for k in displayName mode policyRule.if policyRule.then metadata.controlId metadata.owner; do
+              if ! jq -e --arg k "$k" '.properties | getpath($k | split("."))' "$f" >/dev/null; then
+                echo "::error file=$f::Missing properties.$k"; rc=1
+              fi
+            done
+            echo "Checked $f"
+          done
+          exit $rc
+
+  deploy:
+    needs: validate
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: policy-admin          # required reviewer approves here
+    permissions:
+      id-token: write                  # sign in to Azure with OIDC, no stored secret
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy definitions and assignments
+        env:
+          SUB: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          APPROVER_NOTE: Approved in environment policy-admin
+        run: |
+          set -euo pipefail
+          ARM=https://management.azure.com
+          API=api-version=2023-04-01
+          SCOPE="/subscriptions/$SUB"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          echo '[]' > evidence.json
+
+          {
+            echo "## Policy deployment record"
+            echo ""
+            echo "| Control | Definition | Assignment | Effect | Enforcement | File SHA-256 |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for f in controls/*/policy.json; do
+            ID=$(basename "$(dirname "$f")" | tr '[:upper:]' '[:lower:]')
+            NAME="cac-$ID"
+            HASH=$(sha256sum "$f" | cut -d' ' -f1)
+            DEF_ID="$SCOPE/providers/Microsoft.Authorization/policyDefinitions/$NAME"
+            ASG_ID="$SCOPE/providers/Microsoft.Authorization/policyAssignments/$NAME"
+
+            # 1. Definition: the file from Git, plus provenance
+            jq --arg sha "$GITHUB_SHA" --arg run "$RUN_URL" --arg hash "$HASH" \
+              '{properties: (.properties | .metadata += {sourceCommit:$sha, sourceRun:$run, sourceSha256:$hash})}' \
+              "$f" > def.json
+            az rest --method put --url "$ARM$DEF_ID?$API" --body @def.json -o none
+
+            # 2. Assignment at subscription scope (uses the definition's default effect)
+            jq -n --arg def "$DEF_ID" --arg dn "$(jq -r .properties.displayName "$f")" \
+                  --arg sha "$GITHUB_SHA" --arg run "$RUN_URL" \
+              '{properties: {displayName:$dn, policyDefinitionId:$def, enforcementMode:"Default",
+                             metadata:{assignedBy:"github-actions", sourceCommit:$sha, sourceRun:$run}}}' \
+              > asg.json
+            az rest --method put --url "$ARM$ASG_ID?$API" --body @asg.json -o none
+
+            # 3. Read back what Azure actually stores (evidence comes from Azure, not from the file)
+            EFFECT=$(az rest --method get --url "$ARM$DEF_ID?$API" --query "properties.parameters.effect.defaultValue" -o tsv)
+            MODE=$(az rest --method get --url "$ARM$ASG_ID?$API" --query "properties.enforcementMode" -o tsv)
+            CTRL=$(jq -r .properties.metadata.controlId "$f")
+
+            echo "| $CTRL | \`$NAME\` | \`$NAME\` | $EFFECT | $MODE | \`${HASH:0:12}…\` |" >> "$GITHUB_STEP_SUMMARY"
+
+            jq --arg c "$CTRL" --arg d "$DEF_ID" --arg a "$ASG_ID" --arg e "$EFFECT" --arg m "$MODE" \
+               --arg h "$HASH" --arg s "$GITHUB_SHA" --arg r "$RUN_URL" --arg u "$GITHUB_ACTOR" \
+               --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '. += [{controlId:$c, definitionId:$d, assignmentId:$a, effect:$e, enforcementMode:$m,
+                      fileSha256:$h, commit:$s, run:$r, triggeredBy:$u, deployedAtUtc:$t}]' \
+              evidence.json > tmp.json && mv tmp.json evidence.json
+          done
+
+          {
+            echo ""
+            echo "Commit \`$GITHUB_SHA\` · triggered by @$GITHUB_ACTOR · $APPROVER_NOTE"
+            echo ""
+            echo "Evidence file SHA-256: \`$(sha256sum evidence.json | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: policy-evidence-${{ github.run_id }}
+          path: evidence.json
+          retention-days: 90
